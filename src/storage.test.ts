@@ -1,6 +1,6 @@
 import { logger } from "./logger";
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { isTauri, loadSettings, saveSettings, defaultSettingsData, loadAppData, saveAppData, flushAppData, setDataDir, runBackups, backupDeletedSheet, openBackupsFolder, openExtensionsFolder, chooseFolder, dataDirHasDocuments, migrateDataDir, fetchRates, fetchHistoricalRates, fetchMarketData, getLaunchFile } from './storage';
+import { isTauri, loadSettings, saveSettings, defaultSettingsData, loadAppData, saveAppData, flushAppData, setDataDir, runBackups, backupDeletedSheet, openBackupsFolder, openExtensionsFolder, chooseFolder, dataDirHasDocuments, migrateDataDir, fetchRates, fetchHistoricalRates, fetchMarketData, getLaunchFile, loadExtensionScripts } from './storage';
 import { invoke } from '@tauri-apps/api/core';
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -486,6 +486,37 @@ describe('storage', () => {
       const result = await getLaunchFile();
       expect(invoke).toHaveBeenCalledWith('get_launch_file', undefined);
       expect(result).toBeNull();
+    });
+  });
+
+  describe('loadExtensionScripts', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('returns empty array when not in Tauri', async () => {
+      const result = await loadExtensionScripts();
+      expect(result).toEqual([]);
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it('uses invoke when in Tauri', async () => {
+      vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+      const mockExtensions = [{ name: 'test.js', code: 'console.log("test")' }];
+      vi.mocked(invoke).mockResolvedValue(mockExtensions);
+
+      const result = await loadExtensionScripts();
+      expect(invoke).toHaveBeenCalledWith('load_extensions', undefined);
+      expect(result).toEqual(mockExtensions);
+    });
+
+    it('returns empty array if invoke fails', async () => {
+      vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+      vi.mocked(invoke).mockRejectedValue(new Error('invoke error'));
+
+      const result = await loadExtensionScripts();
+      expect(logger.warn).toHaveBeenCalledWith('loadExtensions failed', expect.any(Error));
+      expect(result).toEqual([]);
     });
   });
 });
