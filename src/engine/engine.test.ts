@@ -369,7 +369,7 @@ describe("extension API", () => {
       return { double: values[0].double };
     });
     eng.evaluateDocument("test_date(2024-01-01)");
-    expect(capturedDate).toBe(new Date("2024-01-01T00:00:00Z").getTime());
+    expect(capturedDate).toBe(new Date(2024, 0, 1).getTime());
   });
   it("setVariable", () => {
     eng.setVariable("myvar", { double: 5, unitId: "USD" });
