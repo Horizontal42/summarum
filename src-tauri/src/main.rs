@@ -78,12 +78,26 @@ fn secure_canonicalize(path: &Path) -> PathBuf {
     canon_or_raw(&p)
 }
 
+fn normalize_for_compare(p: &Path) -> PathBuf {
+    let resolved = secure_canonicalize(p);
+    let mut s = resolved.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{}", stripped);
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_string();
+        }
+        s = s.to_lowercase();
+    }
+    PathBuf::from(s)
+}
+
 /// Exact match against an authorized folder, compared canonicalized so a
 /// symlink or ".." spelling cannot stand in for a different path. A subfolder
 /// of an authorized folder is not itself authorized.
 fn path_allowed(candidate: &Path, allowed: &[PathBuf]) -> bool {
-    let c = secure_canonicalize(candidate);
-    allowed.iter().any(|a| secure_canonicalize(a) == c)
+    let c = normalize_for_compare(candidate);
+    allowed.iter().any(|a| normalize_for_compare(a) == c)
 }
 
 /// The custom folder recorded in the app's own settings.json, if any. Only
@@ -163,6 +177,37 @@ fn docs_dir(app: &AppHandle, dir: &Option<String>) -> Result<PathBuf, String> {
 }
 
 fn safe_name(name: &str) -> bool {
+    if name.is_empty() || name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return false;
+    }
     let path = Path::new(name);
     let mut components = path.components();
     match components.next() {
@@ -209,16 +254,25 @@ fn write_image_file(app: AppHandle, data_base64: String) -> Result<bool, String>
     }
 }
 
+const MAX_BASE64_BYTES: usize = 20 * 1024 * 1024;
+
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() > MAX_BASE64_BYTES {
+        return Err("image too large".into());
+    }
+    let stripped = s.trim_end_matches('=');
+    let pad = s.len() - stripped.len();
+    if pad > 2 || stripped.contains('=') {
+        return Err("invalid base64 padding".into());
+    }
     use std::collections::HashMap;
     let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut map = HashMap::new();
     for (i, c) in alphabet.chars().enumerate() {
         map.insert(c, i as u8);
     }
-    let s: String = s.chars().filter(|c| *c != '=').collect();
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let bytes: Vec<u8> = s
+    let mut out = Vec::with_capacity(stripped.len() * 3 / 4);
+    let bytes: Vec<u8> = stripped
         .chars()
         .map(|c| {
             map.get(&c)
@@ -252,7 +306,11 @@ fn write_atomic_bytes(path: &Path, contents: &[u8]) -> Result<(), String> {
     let count = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}", count));
     fs::write(&tmp, contents).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    if let Err(e) = fs::rename(&tmp, path) {
+        fs::remove_file(&tmp).ok();
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
@@ -270,10 +328,10 @@ async fn write_atomic_async(path: PathBuf, contents: String) {
     let _ = tauri::async_runtime::spawn_blocking(move || write_atomic(&path, &contents)).await;
 }
 
-/// settings.json and friends; DATA_DIR_FILE is Rust's own authorization record
-/// and must not be forgeable from the frontend.
+/// Allowlist of frontend-owned files; DATA_DIR_FILE is Rust's own authorization
+/// record and must never be readable/writable from the frontend.
 fn writable_name(name: &str) -> bool {
-    safe_name(name) && !name.eq_ignore_ascii_case(DATA_DIR_FILE)
+    safe_name(name) && name.eq_ignore_ascii_case("settings.json")
 }
 
 #[tauri::command]
@@ -367,19 +425,32 @@ async fn read_body_capped(resp: reqwest::Response, limit: usize) -> Result<Vec<u
     Ok(buf)
 }
 
-async fn fetch_rates_online() -> Result<RatesPayload, String> {
-    let client = HTTP_CLIENT.get_or_init(|| {
+fn http_client() -> &'static reqwest::Client {
+    HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
+            // CoinGecko returns 403 without a descriptive User-Agent header.
+            .user_agent(concat!(
+                "Summarum/",
+                env!("CARGO_PKG_VERSION"),
+                " (+https://github.com/Horizontal42/summarum)"
+            ))
             .build()
             .unwrap_or_default()
-    });
+    })
+}
+
+async fn fetch_rates_online() -> Result<RatesPayload, String> {
+    let client = http_client();
 
     let resp = client
         .get("https://open.er-api.com/v6/latest/USD")
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("rates api HTTP {}", resp.status()));
+    }
 
     let bytes = read_body_capped(resp, RATES_RESPONSE_LIMIT).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -395,17 +466,25 @@ async fn fetch_rates_online() -> Result<RatesPayload, String> {
         "https://api.coingecko.com/api/v3/simple/price?ids={}&vs_currencies=usd",
         ids.join(",")
     );
-    if let Ok(resp) = client.get(&url).send().await {
-        if let Ok(bytes) = read_body_capped(resp, RATES_RESPONSE_LIMIT).await {
-            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                for (code, id) in CRYPTO {
-                    if let Some(price) = json[id]["usd"].as_f64() {
-                        if price > 0.0 {
-                            rates.insert((*code).into(), serde_json::json!(1.0 / price));
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(bytes) = read_body_capped(resp, RATES_RESPONSE_LIMIT).await {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    for (code, id) in CRYPTO {
+                        if let Some(price) = json[id]["usd"].as_f64() {
+                            if price > 0.0 {
+                                rates.insert((*code).into(), serde_json::json!(1.0 / price));
+                            }
                         }
                     }
                 }
             }
+        }
+        Ok(resp) => {
+            eprintln!("CoinGecko crypto rates request failed: HTTP {}", resp.status());
+        }
+        Err(e) => {
+            eprintln!("CoinGecko crypto rates request failed: {e}");
         }
     }
 
@@ -419,19 +498,39 @@ async fn fetch_rates_online() -> Result<RatesPayload, String> {
     })
 }
 
+const CRYPTO_RETRY_TTL_SECS: u64 = 300;
+
 #[tauri::command]
 async fn fetch_rates(app: AppHandle, force: bool) -> Result<RatesPayload, String> {
+    let cached = read_rates_cache(&app).await;
     if !force {
-        if let Some(cache) = read_rates_cache(&app).await {
-            if now_secs().saturating_sub(cache.fetched_at) < RATES_TTL_SECS {
-                let mut payload = cache.payload;
+        if let Some(cache) = &cached {
+            let age = now_secs().saturating_sub(cache.fetched_at);
+            let ttl = if cache.payload.rates.contains_key("BTC") {
+                RATES_TTL_SECS
+            } else {
+                CRYPTO_RETRY_TTL_SECS
+            };
+            if age < ttl {
+                let mut payload = cache.payload.clone();
                 payload.fetched_at = cache.fetched_at;
                 return Ok(payload);
             }
         }
     }
     match fetch_rates_online().await {
-        Ok(payload) => {
+        Ok(mut payload) => {
+            // If CoinGecko failed transiently, keep previously cached crypto prices
+            // instead of dropping back to the stale hardcoded snapshot.
+            if let Some(prev) = &cached {
+                for (code, _) in CRYPTO {
+                    if !payload.rates.contains_key(*code) {
+                        if let Some(val) = prev.payload.rates.get(*code) {
+                            payload.rates.insert((*code).into(), val.clone());
+                        }
+                    }
+                }
+            }
             let cache = RatesCache {
                 fetched_at: now_secs(),
                 payload: payload.clone(),
@@ -441,8 +540,7 @@ async fn fetch_rates(app: AppHandle, force: bool) -> Result<RatesPayload, String
             }
             Ok(payload)
         }
-        Err(e) => read_rates_cache(&app)
-            .await
+        Err(e) => cached
             .map(|c| {
                 let mut payload = c.payload;
                 payload.fetched_at = c.fetched_at;
@@ -462,94 +560,118 @@ struct MarketCache {
     prices: std::collections::HashMap<String, f64>,
 }
 
+const MAX_MARKET_SYMBOLS: usize = 50;
+
+fn valid_market_symbol(sym: &str) -> bool {
+    !sym.is_empty()
+        && sym.len() <= 16
+        && sym
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '^' | '-'))
+}
+
 #[tauri::command]
 async fn fetch_market_data(
     app: AppHandle,
     symbols: Vec<String>,
 ) -> Result<std::collections::HashMap<String, f64>, String> {
-    let cache_path = data_dir(&app).join("market.json");
-
-    // try cache first
-    if let Some(raw) = read_file_async(cache_path.clone()).await {
-        if let Ok(cache) = serde_json::from_str::<MarketCache>(&raw) {
-            if now_secs().saturating_sub(cache.fetched_at) < MARKET_TTL_SECS {
-                let syms: std::collections::HashSet<&str> =
-                    symbols.iter().map(|s| s.as_str()).collect();
-                let hit: std::collections::HashMap<String, f64> = cache
-                    .prices
-                    .into_iter()
-                    .filter(|(k, _)| syms.contains(k.as_str()))
-                    .collect();
-                if !hit.is_empty() {
-                    return Ok(hit);
-                }
-            }
-        }
-    }
-
+    let symbols: Vec<String> = symbols
+        .into_iter()
+        .filter(|s| valid_market_symbol(s))
+        .take(MAX_MARKET_SYMBOLS)
+        .collect();
     if symbols.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Mozilla/5.0")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let cache_path = data_dir(&app).join("market.json");
+    let mut cached_prices = std::collections::HashMap::new();
 
-    // v7/finance/quote now requires a cookie+crumb pair Yahoo stopped issuing
-    // to plain API clients (returns 401); v8 chart still answers anonymously,
-    // one symbol per request.
-    let futures_reqs = symbols.iter().map(|sym| {
-        let client = client.clone();
-        async move {
-            let url = format!(
-                "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1d&interval=1d",
-                urlencoding::encode(sym)
-            );
-            if let Ok(resp) = client.get(&url).send().await {
-                if let Ok(body) = resp.json::<serde_json::Value>().await {
-                    if let Some(price) =
-                        body["chart"]["result"][0]["meta"]["regularMarketPrice"].as_f64()
-                    {
-                        if price > 0.0 {
-                            return Some((sym.clone(), price));
+    if let Some(raw) = read_file_async(cache_path.clone()).await {
+        if let Ok(cache) = serde_json::from_str::<MarketCache>(&raw) {
+            if now_secs().saturating_sub(cache.fetched_at) < MARKET_TTL_SECS {
+                cached_prices = cache.prices;
+            }
+        }
+    }
+
+    let missing: Vec<String> = symbols
+        .iter()
+        .filter(|s| !cached_prices.contains_key(s.as_str()))
+        .cloned()
+        .collect();
+
+    if !missing.is_empty() {
+        let client = http_client();
+        // v7/finance/quote now requires a cookie+crumb pair Yahoo stopped issuing
+        // to plain API clients (returns 401); v8 chart still answers anonymously,
+        // one symbol per request.
+        let futures_reqs = missing.iter().map(|sym| {
+            let client = client.clone();
+            async move {
+                let url = format!(
+                    "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1d&interval=1d",
+                    urlencoding::encode(sym)
+                );
+                if let Ok(resp) = client.get(&url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = read_body_capped(resp, RATES_RESPONSE_LIMIT).await {
+                            if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                                if let Some(price) =
+                                    body["chart"]["result"][0]["meta"]["regularMarketPrice"].as_f64()
+                                {
+                                    if price > 0.0 {
+                                        return Some((sym.clone(), price));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                None
             }
-            None
-        }
-    });
+        });
 
-    let mut prices = std::collections::HashMap::new();
-    let results = futures::future::join_all(futures_reqs).await;
-    for (sym, price) in results.into_iter().flatten() {
-        prices.insert(sym, price);
+        let results = futures::future::join_all(futures_reqs).await;
+        let mut updated = false;
+        for (sym, price) in results.into_iter().flatten() {
+            cached_prices.insert(sym, price);
+            updated = true;
+        }
+        if updated {
+            let cache = MarketCache {
+                fetched_at: now_secs(),
+                prices: cached_prices.clone(),
+            };
+            if let Ok(raw) = serde_json::to_string(&cache) {
+                write_atomic_async(cache_path, raw).await;
+            }
+        }
     }
 
-    if !prices.is_empty() {
-        let cache = MarketCache {
-            fetched_at: now_secs(),
-            prices: prices.clone(),
-        };
-        if let Ok(raw) = serde_json::to_string(&cache) {
-            write_atomic_async(cache_path, raw).await;
-        }
-    }
-
-    Ok(prices)
+    let syms: std::collections::HashSet<&str> = symbols.iter().map(|s| s.as_str()).collect();
+    Ok(cached_prices
+        .into_iter()
+        .filter(|(k, _)| syms.contains(k.as_str()))
+        .collect())
 }
 
 // ---------- historical rates (frankfurter.app, cached permanently per date)
 
 fn valid_date_str(date: &str) -> bool {
     let parts: Vec<&str> = date.split('-').collect();
-    parts.len() == 3
-        && parts[0].len() == 4
-        && parts[1].len() == 2
-        && parts[2].len() == 2
-        && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let y: u32 = parts[0].parse().unwrap_or(0);
+    let m: u32 = parts[1].parse().unwrap_or(0);
+    let d: u32 = parts[2].parse().unwrap_or(0);
+    (1999..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
 }
 
 static HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -585,16 +707,14 @@ async fn fetch_historical_rates(
             return Ok(cached);
         }
     }
-    let client = HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default()
-    });
+    let client = http_client();
     // api.frankfurter.app 301-redirects here now, and the old domain is
     // flaky over reqwest/rustls-tls — go straight to the stable host
     let url = format!("https://api.frankfurter.dev/v1/{}?from=USD", date);
     let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("historical rates HTTP {}", resp.status()));
+    }
 
     let bytes = read_body_capped(resp, RATES_RESPONSE_LIMIT).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -616,7 +736,7 @@ async fn fetch_historical_rates_batch(
     let mut results = std::collections::HashMap::new();
     let mut missing_dates = Vec::new();
 
-    for date in &dates {
+    for date in dates.iter().take(50) {
         if !valid_date_str(date) {
             continue;
         }
@@ -635,12 +755,7 @@ async fn fetch_historical_rates_batch(
         return Ok(results);
     }
 
-    let client = HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .unwrap_or_default()
-    });
+    let client = http_client();
 
     let mut futures = Vec::new();
 
@@ -652,16 +767,18 @@ async fn fetch_historical_rates_batch(
         futures.push(async move {
             let mut rate_map = None;
             if let Ok(resp) = client_clone.get(&url).send().await {
-                if let Ok(bytes) = read_body_capped(resp, RATES_RESPONSE_LIMIT).await {
-                    if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        if let Some(rates_obj) = body["rates"].as_object() {
-                            let daily_rates = parse_rate_map(rates_obj);
-                            let cache_path =
-                                data_dir(&app_clone).join(format!("rates-{}.json", date));
-                            if let Ok(serialized) = serde_json::to_string(&daily_rates) {
-                                write_atomic_async(cache_path, serialized).await;
+                if resp.status().is_success() {
+                    if let Ok(bytes) = read_body_capped(resp, RATES_RESPONSE_LIMIT).await {
+                        if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            if let Some(rates_obj) = body["rates"].as_object() {
+                                let daily_rates = parse_rate_map(rates_obj);
+                                let cache_path =
+                                    data_dir(&app_clone).join(format!("rates-{}.json", date));
+                                if let Ok(serialized) = serde_json::to_string(&daily_rates) {
+                                    write_atomic_async(cache_path, serialized).await;
+                                }
+                                rate_map = Some((date, daily_rates));
                             }
-                            rate_map = Some((date, daily_rates));
                         }
                     }
                 }
@@ -742,8 +859,10 @@ fn run_backups(app: AppHandle, dir: Option<String>, retention_days: u32) -> Resu
     }
 
     // prune the deleted-sheets bin by age
-    let cutoff =
-        SystemTime::now() - std::time::Duration::from_secs(u64::from(retention_days) * 86400);
+    let safe_days = u64::from(retention_days.min(3650));
+    let cutoff = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(safe_days * 86400))
+        .unwrap_or(UNIX_EPOCH);
     if let Ok(entries) = fs::read_dir(bdir.join("deleted")) {
         for entry in entries.flatten() {
             if let Ok(meta) = entry.metadata() {
@@ -822,6 +941,9 @@ fn migrate_data_dir(
     new_dir: String,
     strategy: String,
 ) -> Result<(), String> {
+    if !matches!(strategy.as_str(), "move" | "overwrite" | "use_existing") {
+        return Err("unknown migration strategy".into());
+    }
     // `old_dir` is exactly as untrusted as `new_dir`: on "move" this function
     // deletes documents.json and every file under backups/ beneath it, so it
     // has to clear the gate before anything else happens.
@@ -829,28 +951,30 @@ fn migrate_data_dir(
     let new = PathBuf::from(&new_dir);
     // canonicalize: "C:\Data" and "c:\data" are the same folder on Windows
     let canon_new = fs::canonicalize(&new).map_err(|e| e.to_string())?;
+    let norm_new = normalize_for_compare(&canon_new);
     let gate = app.state::<DataDirGate>();
     {
         let picked = gate.picked.lock().unwrap();
-        if picked.as_deref() != Some(canon_new.as_path()) {
+        if picked.as_deref().map(normalize_for_compare).as_ref() != Some(&norm_new) {
             return Err("target folder was not chosen by the user".into());
         }
     }
-    let canon_old = fs::canonicalize(&old).unwrap_or_else(|_| old.clone());
-    if canon_old == canon_new || strategy == "use_existing" {
+    let norm_old = normalize_for_compare(&old);
+    if norm_old == norm_new || strategy == "use_existing" {
         gate.picked.lock().unwrap().take();
         return commit_data_dir(&app, &canon_new);
     }
     let old_docs = old.join("documents.json");
     if old_docs.exists() {
-        fs::copy(&old_docs, new.join("documents.json")).map_err(|e| e.to_string())?;
+        let bytes = fs::read(&old_docs).map_err(|e| e.to_string())?;
+        write_atomic_bytes(&new.join("documents.json"), &bytes)?;
     }
     // merge backups (skip files that already exist in the target)
     let mut all_copied = true;
     for sub in ["backups", "backups/deleted"] {
         let from = old.join(sub);
         let to = new.join(sub);
-        fs::create_dir_all(&to).ok();
+        fs::create_dir_all(&to).map_err(|e| e.to_string())?;
         if let Ok(entries) = fs::read_dir(&from) {
             for entry in entries.flatten() {
                 let dest = to.join(entry.file_name());
@@ -862,14 +986,15 @@ fn migrate_data_dir(
         }
     }
     gate.picked.lock().unwrap().take();
-    // originals removed only after everything is actually copied
-    if old_docs.exists() {
-        fs::remove_file(&old_docs).ok();
-    }
-    // one level at a time, files only — a recursive delete of anything named
-    // "backups" is too big a hammer even for a gated path.
-    // run_backups/backup_deleted_sheet only ever write flat files here.
+    commit_data_dir(&app, &canon_new)?;
+    // originals removed only after everything is actually copied and committed
     if all_copied {
+        if old_docs.exists() {
+            fs::remove_file(&old_docs).ok();
+        }
+        // one level at a time, files only — a recursive delete of anything named
+        // "backups" is too big a hammer even for a gated path.
+        // run_backups/backup_deleted_sheet only ever write flat files here.
         for sub in ["backups", "backups/deleted"] {
             if let Ok(entries) = fs::read_dir(old.join(sub)) {
                 for entry in entries.flatten() {
@@ -881,7 +1006,7 @@ fn migrate_data_dir(
             }
         }
     }
-    commit_data_dir(&app, &canon_new)
+    Ok(())
 }
 
 /// Paths the OS actually handed us in a window drop event. The frontend can
@@ -931,13 +1056,23 @@ fn extensions_dir(app: &AppHandle) -> PathBuf {
     dir
 }
 
+const MAX_EXTENSIONS: usize = 50;
+
 #[tauri::command]
 fn load_extensions(app: AppHandle) -> Vec<ExtensionScript> {
     let mut out = Vec::new();
     if let Ok(entries) = fs::read_dir(extensions_dir(&app)) {
         for entry in entries.flatten() {
+            if out.len() >= MAX_EXTENSIONS {
+                break;
+            }
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "js") {
+                if let Ok(meta) = fs::metadata(&path) {
+                    if meta.len() > MAX_SHEET_BYTES {
+                        continue;
+                    }
+                }
                 if let Ok(code) = fs::read_to_string(&path) {
                     out.push(ExtensionScript {
                         name: entry.file_name().to_string_lossy().into_owned(),
@@ -1161,9 +1296,17 @@ mod tests {
         assert!(!writable_name("DATA-DIR.TXT"));
     }
     #[test]
-    fn writable_name_accepts_ordinary_app_files() {
+    fn safe_name_rejects_trailing_dot_space_and_reserved() {
+        assert!(!safe_name("data-dir.txt."));
+        assert!(!safe_name("data-dir.txt "));
+        assert!(!safe_name("CON"));
+        assert!(!safe_name("nul.json"));
+    }
+    #[test]
+    fn writable_name_allows_only_settings() {
         assert!(writable_name("settings.json"));
-        assert!(writable_name("documents.json"));
+        assert!(!writable_name("documents.json"));
+        assert!(!writable_name("data-dir.txt."));
     }
 
     fn temp_subdir(tag: &str) -> PathBuf {

@@ -213,6 +213,7 @@ export class SumEditor {
               // --results-width lives on #editor-wrap; the divider drags it
               paddingRight: "var(--results-width, 42%)",
               paddingLeft: "16px",
+              minHeight: "100%",
               overflowWrap: "anywhere",
             },
             ".cm-cursor, .cm-dropCursor": {

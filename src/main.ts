@@ -267,6 +267,7 @@ function createDeleteButton(
     );
     delete appData.contents[doc.id];
     removeDocById(doc.id);
+    workspace.invalidateAll();
     if (appData.activeId === doc.id) switchDoc(appData.docs[0].id);
     else renderDocList();
     saveAppData(appData);
@@ -341,6 +342,7 @@ async function closeActiveDoc(): Promise<void> {
   void backupDeletedSheet(settings.dataDir, doc.title, content);
   delete data.contents[doc.id];
   removeDocById(doc.id);
+  workspace.invalidateAll();
   const nextId = data.docs[idx] ? data.docs[idx].id : (data.docs[idx - 1]?.id ?? data.docs[0].id);
   switchDoc(nextId);
   saveAppData(data);
@@ -403,10 +405,10 @@ function bindFormattingSettings(): void {
 
   const save = () => {
     settings.theme = themeSel.value as SettingsData["theme"];
-    settings.precision = Math.max(
-      0,
-      Math.min(15, Number(precision.value) || 2),
-    );
+    const p = Number(precision.value);
+    settings.precision = Number.isFinite(p)
+      ? Math.max(0, Math.min(15, Math.round(p)))
+      : 2;
     settings.groupSeparator = groupSep.value;
     settings.decimalSeparator = decimalSep.value;
     // "1,234,56" is unreadable — a comma decimal forces a space group separator
@@ -1071,6 +1073,19 @@ function bindMiscUI(): void {
 
   $("#open-search").addEventListener("click", () => search.open());
 
+  // clicking anywhere in the blank editor area (outside .cm-content,
+  // result pills, column divider, and native scrollbars) focuses the editor
+  $("#editor-wrap").addEventListener("mousedown", (e) => {
+    const target = e.target as HTMLElement;
+    if (target.closest(".cm-content, .result-line, #col-divider, .cm-tooltip")) return;
+    if (target === editor.view.scrollDOM) {
+      const rect = target.getBoundingClientRect();
+      if (e.clientX >= rect.left + target.clientWidth || e.clientY >= rect.top + target.clientHeight) return;
+    }
+    e.preventDefault();
+    editor.focus();
+  });
+
   window.addEventListener("focus", () => {
     lastWindowFocusAt = performance.now();
   });
@@ -1122,6 +1137,7 @@ function bindDividerUI(): void {
     document.body.style.cursor = "col-resize";
     const onMove = (ev: MouseEvent) => {
       const rect = wrap.getBoundingClientRect();
+      if (!rect.width) return;
       const pct = ((rect.right - ev.clientX) / rect.width) * 100;
       settings.resultsWidth = Math.round(Math.max(20, Math.min(60, pct)));
       wrap.style.setProperty("--results-width", `${settings.resultsWidth}%`);
@@ -1143,23 +1159,20 @@ function bindDividerUI(): void {
 
 function bindKeyboardShortcuts(): void {
   document.addEventListener("keydown", (e) => {
-    if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "n") {
+    if (!e.ctrlKey || e.altKey || e.metaKey) return;
+    if (!e.shiftKey && e.code === "KeyN") {
       e.preventDefault();
       newDoc();
-    }
-    if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "w") {
+    } else if (!e.shiftKey && e.code === "KeyW") {
       e.preventDefault();
       void closeActiveDoc();
-    }
-    if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "b") {
+    } else if (!e.shiftKey && e.code === "KeyB") {
       e.preventDefault();
       $("#toggle-sidebar").click();
-    }
-    if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+    } else if (!e.shiftKey && e.code === "KeyF") {
       e.preventDefault();
       search.open();
-    }
-    if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {
+    } else if (e.shiftKey && e.code === "KeyC") {
       e.preventDefault();
       void navigator.clipboard.writeText(editor.getSheetWithResults());
       toast(t("copied"));

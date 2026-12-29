@@ -1,6 +1,7 @@
 // Full-text and numeric ("> 100", "~ 50") search across every open sheet.
 // Owns the #search-overlay DOM and its own input debounce.
 import { SumEngine, Value } from "../engine";
+import { toBase } from "../engine/evaluator";
 import { Workspace } from "../workspace";
 
 export interface SearchHit {
@@ -50,7 +51,8 @@ export function searchAllSheets(deps: SearchDeps, query: string): SearchHit[] {
   const docs = deps.docs();
   const rq = parseResultQuery(deps.engine, q);
   if (rq && rq.threshold.kind === "quantity") {
-    const th = rq.threshold.value;
+    const thUnit = rq.threshold.unit;
+    const th = thUnit ? toBase(rq.threshold) : rq.threshold.value;
     const hits: SearchHit[] = [];
     for (const doc of docs) {
       const results = deps.workspace.getCachedResults(doc);
@@ -58,7 +60,10 @@ export function searchAllSheets(deps: SearchDeps, query: string): SearchHit[] {
       for (let i = 0; i < results.length; i++) {
         const r = results[i];
         if (!r.value || r.value.kind !== "quantity") continue;
-        const v = r.value.value;
+        if (thUnit) {
+          if (!r.value.unit || r.value.unit.dimension !== thUnit.dimension) continue;
+        }
+        const v = thUnit ? toBase(r.value) : r.value.value;
         let match = false;
         switch (rq.op) {
           case ">":
@@ -119,7 +124,12 @@ export function initSearch(deps: SearchDeps): SearchController {
   const input = $<HTMLInputElement>("#search-input");
   const resultsEl = $("#search-results");
 
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
   function close(): void {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
     overlay.classList.add("hidden");
   }
 
@@ -154,18 +164,23 @@ export function initSearch(deps: SearchDeps): SearchController {
     resultsEl.appendChild(frag);
   }
 
-  // a numeric query re-evaluates every open sheet — debounce so fast typing
-  // doesn't recompute the whole workspace on every keystroke
-  let searchTimer: ReturnType<typeof setTimeout> | null = null;
   input.addEventListener("input", () => {
     if (searchTimer) clearTimeout(searchTimer);
     const q = input.value;
-    searchTimer = setTimeout(() => render(q, searchAllSheets(deps, q)), 150);
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      render(q, searchAllSheets(deps, q));
+    }, 150);
   });
   input.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       close();
     } else if (e.key === "Enter") {
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+        render(input.value, searchAllSheets(deps, input.value));
+      }
       resultsEl.querySelector<HTMLElement>(".search-item")?.click();
     }
   });

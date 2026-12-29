@@ -26,8 +26,9 @@ export async function exportSheetImage(deps: ExportImageDeps): Promise<void> {
   const ctx2 = canvas.getContext("2d")!;
   ctx2.font = `${fontSize}px ${monoFont}`;
   const maxWidth = rawLines.reduce((m, l) => Math.max(m, ctx2.measureText(l).width), 0) + padX * 4 + 150;
-  const w = Math.max(400, maxWidth);
-  const h = padTop + rawLines.length * lineH + padBot;
+  const maxDim = Math.floor(16384 / dpr);
+  const w = Math.min(maxDim, Math.max(400, maxWidth));
+  const h = Math.min(maxDim, padTop + rawLines.length * lineH + padBot);
 
   canvas.width = w * dpr;
   canvas.height = h * dpr;

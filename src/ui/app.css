@@ -333,6 +333,12 @@ body {
 .cm-content {
   caret-color: var(--caret);
   color: var(--fg);
+  outline: none;
+}
+.cm-content:focus, .cm-content:focus-visible { outline: none; }
+.cm-announced {
+  position: fixed;
+  top: -10000px;
 }
 .cm-line { padding: 0; }
 .cm-cursor { border-left-color: var(--caret); }

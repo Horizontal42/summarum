@@ -103,24 +103,18 @@ export class Workspace {
    * Explicit rename: rewrite `@OldTitle.` / `@[Old Title].` to the new name
    * in every *other* sheet. Returns only the sheets whose text changed.
    */
-  renameSheet(
-    renamedId: string,
-    oldTitle: string,
-    newTitle: string,
-  ): { id: string; text: string }[] {
-    const oldEsc = escapeRegExp(oldTitle.trim());
-    const bareRe = new RegExp(`@${oldEsc}\\.`, "gu");
-    const bracketRe = new RegExp(`@\\[\\s*${oldEsc}\\s*\\]\\.`, "gu");
+  renameSheet(renamedId: string, oldTitle: string, newTitle: string): { id: string; text: string }[] {
+    const trimmedOld = oldTitle.trim();
     const trimmedNew = newTitle.trim();
-    const replacement = /^[\p{L}_][\p{L}\d_]*$/u.test(trimmedNew)
-      ? `@${trimmedNew}.`
-      : `@[${trimmedNew}].`;
+    if (!trimmedOld || !trimmedNew) return [];
+    const oldEsc = escapeRegExp(trimmedOld);
+    const bareRe = new RegExp(`@${oldEsc}\\.`, "giu");
+    const bracketRe = new RegExp(`@\\[\\s*${oldEsc}\\s*\\]\\.`, "giu");
+    const replacement = /^[\p{L}_][\p{L}\d_]*$/u.test(trimmedNew) ? `@${trimmedNew}.` : `@[${trimmedNew}].`;
     const out: { id: string; text: string }[] = [];
     for (const s of this.sheets()) {
       if (s.id === renamedId) continue;
-      const rewritten = s.text
-        .replace(bareRe, replacement)
-        .replace(bracketRe, replacement);
+      const rewritten = s.text.replace(bareRe, () => replacement).replace(bracketRe, () => replacement);
       if (rewritten !== s.text) out.push({ id: s.id, text: rewritten });
     }
     return out;

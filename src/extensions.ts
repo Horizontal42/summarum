@@ -151,8 +151,12 @@ function exposeApi(
     if (
       !spec ||
       typeof spec.id !== "string" ||
+      !spec.id ||
       typeof spec.baseUnitId !== "string" ||
-      typeof spec.ratio !== "number"
+      !spec.baseUnitId ||
+      typeof spec.ratio !== "number" ||
+      !Number.isFinite(spec.ratio) ||
+      spec.ratio <= 0
     ) {
       throw new Error("expects { id, phrases, baseUnitId, ratio }");
     }

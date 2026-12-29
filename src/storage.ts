@@ -108,6 +108,7 @@ export async function loadAppData(dataDir: string): Promise<AppData | null> {
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingData: AppData | null = null;
 let currentDataDir = "";
+let flushInFlight: Promise<void> | null = null;
 
 export function setDataDir(dataDir: string): void {
   currentDataDir = dataDir;
@@ -121,20 +122,40 @@ export function saveAppData(data: AppData): void {
 }
 
 /** write whatever is pending right now (used before quitting) */
-export async function flushAppData(): Promise<void> {
+export function flushAppData(): Promise<void> {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
-  if (!pendingData) return;
-  const raw = JSON.stringify(pendingData);
-  pendingData = null;
-  try {
-    if (isTauri()) await invoke("save_documents", { dir: dirArg(currentDataDir), contents: raw });
-    else localStorage.setItem("summarum.documents", raw);
-  } catch (e) {
-    logger.warn("saveAppData failed", e);
+  const doFlush = async (): Promise<void> => {
+    while (pendingData) {
+      const dataToSave = pendingData;
+      const raw = JSON.stringify(dataToSave);
+      pendingData = null;
+      try {
+        if (isTauri()) await invoke("save_documents", { dir: dirArg(currentDataDir), contents: raw });
+        else localStorage.setItem("summarum.documents", raw);
+      } catch (e) {
+        // Restore snapshot if nothing newer arrived while saving so edits aren't lost.
+        if (!pendingData) pendingData = dataToSave;
+        logger.warn("saveAppData failed", e);
+        break;
+      }
+    }
+  };
+  if (flushInFlight) {
+    const next = flushInFlight.then(doFlush);
+    flushInFlight = next.finally(() => {
+      if (flushInFlight === next) flushInFlight = null;
+    });
+    return flushInFlight;
   }
+  if (!pendingData) return Promise.resolve();
+  const run = doFlush();
+  flushInFlight = run.finally(() => {
+    if (flushInFlight === run) flushInFlight = null;
+  });
+  return flushInFlight;
 }
 
 /** quit initiated from the tray: flush unsaved edits, then exit for real */
@@ -201,6 +222,7 @@ export async function fetchRates(force = false): Promise<RatesPayload | null> {
       return await invoke<RatesPayload>("fetch_rates", { force });
     }
     const res = await fetch("https://open.er-api.com/v6/latest/USD");
+    if (!res.ok) return null;
     const json = await res.json();
     if (json?.result === "success") {
       return { date: json.time_last_update_utc, rates: json.rates, fetchedAt: Math.floor(Date.now() / 1000) };
@@ -238,7 +260,9 @@ export async function fetchHistoricalRates(date: string): Promise<Record<string,
     if (isTauri()) {
       return await invoke<Record<string, number>>("fetch_historical_rates", { date });
     }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
     const res = await fetch(`https://api.frankfurter.dev/v1/${date}?from=USD`);
+    if (!res.ok) return null;
     const json = await res.json();
     if (!json?.rates) return null;
     const out: Record<string, number> = { USD: 1 };
@@ -325,7 +349,7 @@ export async function onFileDrop(cb: (content: string) => void): Promise<void> {
   window.addEventListener("drop", async (e) => {
     e.preventDefault();
     for (const f of e.dataTransfer?.files ?? []) {
-      if (/\.(numi|txt|md)$/i.test(f.name)) cb(await f.text());
+      if (/\.(numi|sum|txt|md)$/i.test(f.name)) cb(await f.text());
     }
   });
 }

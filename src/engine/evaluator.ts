@@ -282,6 +282,8 @@ function evalBit(op: string, l: Value, r: Value): Value {
     throw new EvalError("bitwise needs integers");
   if (!l.value.isFinite() || !r.value.isFinite())
     throw new EvalError("bitwise needs finite integers");
+  if (l.value.abs().gte("1e10000") || r.value.abs().gte("1e10000"))
+    throw new EvalError("bitwise operand too large");
   const a = BigInt(l.value.toDecimalPlaces(0).toFixed(0));
   const b = BigInt(r.value.toDecimalPlaces(0).toFixed(0));
   if ((op === "shl" || op === "shr") && (b < 0n || b > 256n))
@@ -409,6 +411,8 @@ function evalConv(v: Value, target: ConvTarget, ctx: EvalCtx): Value {
       const ms = v.value.gt(1e12)
         ? v.value.toNumber()
         : v.value.mul(1000).toNumber();
+      if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15)
+        throw new EvalError("date out of range");
       return { kind: "date", ms, hasTime: true };
     }
   }
@@ -471,6 +475,9 @@ function evalDateArith(op: string, l: Value, r: Value): Value {
     ms = date.ms + seconds.mul(1000).toNumber() * (op === "minus" ? -1 : 1);
     // "today + 2 hours" must show the time part to be visible at all
     if (!seconds.mod(86400).isZero()) hasTime = true;
+  }
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) {
+    throw new EvalError("date out of range");
   }
   return { ...date, ms, hasTime };
 }

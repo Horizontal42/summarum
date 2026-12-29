@@ -60,15 +60,15 @@ function tryLexDate(rest: string, i: number, dateOrder: DateOrder): Lex | null {
 function tryLexBaseNumber(rest: string, i: number): Lex | null {
   const hex = /^0[xX][0-9a-fA-F]+/.exec(rest);
   if (hex) {
-    return { type: "num", raw: hex[0], start: i, end: i + hex[0].length, value: new Decimal(parseInt(hex[0], 16)), repr: "hex" };
+    return { type: "num", raw: hex[0], start: i, end: i + hex[0].length, value: new Decimal(BigInt(hex[0]).toString()), repr: "hex" };
   }
   const bin = /^0[bB][01]+/.exec(rest);
   if (bin) {
-    return { type: "num", raw: bin[0], start: i, end: i + bin[0].length, value: new Decimal(parseInt(bin[0].slice(2), 2)), repr: "binary" };
+    return { type: "num", raw: bin[0], start: i, end: i + bin[0].length, value: new Decimal(BigInt(bin[0]).toString()), repr: "binary" };
   }
   const oct = /^0[oO][0-7]+/.exec(rest);
   if (oct) {
-    return { type: "num", raw: oct[0], start: i, end: i + oct[0].length, value: new Decimal(parseInt(oct[0].slice(2), 8)), repr: "octal" };
+    return { type: "num", raw: oct[0], start: i, end: i + oct[0].length, value: new Decimal(BigInt(oct[0]).toString()), repr: "octal" };
   }
   return null;
 }

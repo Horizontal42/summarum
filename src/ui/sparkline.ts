@@ -7,8 +7,10 @@ export function buildSparkline(pts: number[], top: number): SVGSVGElement {
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.classList.add("result-sparkline");
   svg.style.top = `${top}px`;
-  const min = Math.min(...pts), max = Math.max(...pts);
-  if (min === max) {
+  const clean = pts.filter((v) => Number.isFinite(v));
+  if (clean.length === 0) return svg;
+  const min = Math.min(...clean), max = Math.max(...clean);
+  if (clean.length === 1 || min === max) {
     const line = document.createElementNS(NS, "line");
     line.setAttribute("x1", String(pad));
     line.setAttribute("y1", String(H / 2));
@@ -18,8 +20,8 @@ export function buildSparkline(pts: number[], top: number): SVGSVGElement {
     line.setAttribute("stroke-width", "1.5");
     svg.appendChild(line);
   } else {
-    const coords = pts.map((v, i) => {
-      const x = pad + (i / (pts.length - 1)) * (W - 2 * pad);
+    const coords = clean.map((v, i) => {
+      const x = pad + (i / (clean.length - 1)) * (W - 2 * pad);
       const y = pad + (1 - (v - min) / (max - min)) * (H - 2 * pad);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     }).join(" ");
@@ -31,7 +33,7 @@ export function buildSparkline(pts: number[], top: number): SVGSVGElement {
     poly.setAttribute("stroke-linecap", "round");
     poly.setAttribute("stroke-linejoin", "round");
     svg.appendChild(poly);
-    const last = pts[pts.length - 1];
+    const last = clean[clean.length - 1];
     const cx = (W - pad).toFixed(1);
     const cy = (pad + (1 - (last - min) / (max - min)) * (H - 2 * pad)).toFixed(1);
     const dot = document.createElementNS(NS, "circle");

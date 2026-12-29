@@ -405,7 +405,7 @@ describe('storage', () => {
 
     it('uses fetch when not in Tauri', async () => {
       const mockResponse = { result: 'success', time_last_update_utc: '2024-01-01', rates: { EUR: 0.85 } };
-      vi.mocked(fetch).mockResolvedValue({ json: vi.fn().mockResolvedValue(mockResponse) } as unknown as Response);
+      vi.mocked(fetch).mockResolvedValue({ ok: true, json: vi.fn().mockResolvedValue(mockResponse) } as unknown as Response);
 
       const result = await fetchRates();
       expect(fetch).toHaveBeenCalledWith('https://open.er-api.com/v6/latest/USD');
@@ -442,7 +442,7 @@ describe('storage', () => {
 
     it('uses fetch when not in Tauri and formats rates correctly', async () => {
       const mockResponse = { rates: { EUR: 0.85, GBP: 0.75, JPY: -1 } }; // negative value should be ignored
-      vi.mocked(fetch).mockResolvedValue({ json: vi.fn().mockResolvedValue(mockResponse) } as unknown as Response);
+      vi.mocked(fetch).mockResolvedValue({ ok: true, json: vi.fn().mockResolvedValue(mockResponse) } as unknown as Response);
 
       const result = await fetchHistoricalRates('2024-01-01');
       expect(fetch).toHaveBeenCalledWith('https://api.frankfurter.dev/v1/2024-01-01?from=USD');

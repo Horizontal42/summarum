@@ -125,6 +125,7 @@ export class SumEngine {
       let tokens: Token[] = [];
       let parsed: ParsedLine = { expr: null };
       let value: Value | null = null;
+      let formatted: string | null = null;
       let lineError: string | undefined;
       try {
         tokens = tokenize(line, this.reg, this.dateOrder);
@@ -140,6 +141,8 @@ export class SumEngine {
           };
           value = evaluate(parsed.expr, ctx);
         }
+        if (value?.kind === "quantity" && !value.value.isFinite()) value = null;
+        if (value && value.kind !== "chart") formatted = formatValue(value, this.settings);
       } catch (e) {
         if (e instanceof XRefError) {
           lineError = e.message;
@@ -152,14 +155,14 @@ export class SumEngine {
         }
         // a line without a result beats a dead sheet.
         value = null;
+        formatted = null;
       }
-      if (value?.kind === "quantity" && !value.value.isFinite()) value = null;
       if (value && parsed.assign) vars.set(parsed.assign, value);
 
       lineValues.push(value);
       lineKinds.push("normal");
       results.push({
-        text: (value && value.kind !== "chart") ? formatValue(value, this.settings) : null,
+        text: formatted,
         value,
         kind: "normal",
         tokens,
@@ -225,6 +228,7 @@ export class SumEngine {
       dimension: base.dimension,
       ratio: base.ratio.mul(spec.ratio),
       ...(base.offset ? { offset: base.offset } : {}),
+      ...(base.reciprocal ? { reciprocal: base.reciprocal } : {}),
       format: spec.format ?? spec.id,
     };
     this.reg.unitsById.set(unit.id, unit);
